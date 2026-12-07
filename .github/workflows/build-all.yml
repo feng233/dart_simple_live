@@ -1,0 +1,430 @@
+name: build-all-platforms
+
+# 全平台编译 + 自动发布 Release
+#
+# 触发方式：
+#   1. 推送 v* 标签（例如 v1.11.4）      -> 编译全部平台并发布 Release
+#   2. Actions 页面手动 Run workflow     -> version 留空只编译；填 v1.11.4 则同时发版
+#
+# 覆盖产物：
+#   Android  : arm64-v8a / armeabi-v7a / x86_64 / universal APK
+#   iOS      : 未签名 IPA
+#   macOS    : dmg + zip
+#   Windows  : msix + zip
+#   Linux    : deb + zip
+#   TV 端    : Android APK（3 ABI + universal）+ Windows zip
+#
+# 无需上游私有 secrets：发布使用仓库自带的 GITHUB_TOKEN。
+# Android 签名：有 KEYSTORE_BASE64 时用真实证书，否则自动生成一次性证书。
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，例如 v1.11.4；留空则只编译、不发布 Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: "17"
+  XCODE_VERSION: "26.3"
+  ANDROID_API_LEVEL: "36"
+  ANDROID_BUILD_TOOLS_VERSION: "35.0.0"
+  ANDROID_NDK_VERSION: "28.2.13676358"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Android / iOS / macOS
+  # ---------------------------------------------------------------------------
+  app-android-ios-macos:
+    name: APP - Android / iOS / macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      # device_info_plus 12.4.x 需要 iOS 26.1+ SDK；runner 默认 Xcode 可能太旧
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [ -d "$target" ]; then
+            sudo xcode-select --switch "$target"
+            echo "使用 Xcode ${XCODE_VERSION}"
+          else
+            echo "未找到 ${target}，沿用 runner 默认 Xcode：$(xcodebuild -version | head -1)"
+          fi
+
+      - name: Prepare Android signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: bash scripts/ci/prepare_android_signing.sh simple_live_app
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-${{ env.ANDROID_API_LEVEL }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+            ndk;${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_app/.fvmrc
+          cache: true
+
+      - name: Configure Flutter
+        run: |
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter config --enable-macos-desktop
+
+      - name: Restore packages
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Build Android APK (split per ABI)
+        working-directory: simple_live_app
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build Android APK (universal)
+        working-directory: simple_live_app
+        run: flutter build apk --release
+
+      - name: Rename Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd simple_live_app/build/app/outputs/flutter-apk
+          mv app-arm64-v8a-release.apk   SimpleLive-android-arm64-v8a.apk
+          mv app-armeabi-v7a-release.apk SimpleLive-android-armeabi-v7a.apk
+          mv app-x86_64-release.apk      SimpleLive-android-x86_64.apk
+          mv app-release.apk             SimpleLive-android-universal.apk
+          ls -lh
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: android
+          if-no-files-found: error
+          path: simple_live_app/build/app/outputs/flutter-apk/SimpleLive-android-*.apk
+
+      - name: Build iOS (unsigned)
+        working-directory: simple_live_app
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd simple_live_app/build/ios/iphoneos
+          rm -rf Payload SimpleLive-ios-unsigned.ipa
+          mkdir -p Payload
+          cp -R Runner.app Payload/Runner.app
+          zip -qry SimpleLive-ios-unsigned.ipa Payload
+          ls -lh SimpleLive-ios-unsigned.ipa
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          if-no-files-found: error
+          path: simple_live_app/build/ios/iphoneos/SimpleLive-ios-unsigned.ipa
+
+      - name: Install appdmg
+        run: npm install -g appdmg
+
+      - name: Install flutter_distributor
+        run: dart pub global activate flutter_distributor
+
+      - name: Build macOS (dmg + zip)
+        working-directory: simple_live_app
+        run: flutter_distributor package --platform macos --targets dmg,zip --skip-clean
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          if-no-files-found: error
+          path: |
+            simple_live_app/build/dist/*/*.dmg
+            simple_live_app/build/dist/*/*.zip
+
+  # ---------------------------------------------------------------------------
+  # Linux
+  # ---------------------------------------------------------------------------
+  app-linux:
+    name: APP - Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libasound2-dev libmpv-dev mpv libfuse2
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_app/.fvmrc
+          cache: true
+
+      - name: Enable Linux desktop
+        run: flutter config --enable-linux-desktop
+
+      - name: Restore packages
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Install flutter_distributor
+        run: dart pub global activate flutter_distributor
+
+      - name: Build Linux (deb + zip)
+        working-directory: simple_live_app
+        run: flutter_distributor package --platform linux --targets deb,zip --skip-clean
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          if-no-files-found: error
+          path: |
+            simple_live_app/build/dist/*/*.deb
+            simple_live_app/build/dist/*/*.zip
+
+  # ---------------------------------------------------------------------------
+  # Windows
+  # ---------------------------------------------------------------------------
+  app-windows:
+    name: APP - Windows
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_app/.fvmrc
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Restore packages
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Install flutter_distributor
+        run: |
+          dart pub global activate flutter_distributor
+          "$env:LOCALAPPDATA\Pub\Cache\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Windows (msix + zip)
+        working-directory: simple_live_app
+        run: flutter_distributor package --platform windows --targets msix,zip --skip-clean
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          if-no-files-found: error
+          path: |
+            simple_live_app/build/dist/*/*.msix
+            simple_live_app/build/dist/*/*.zip
+
+  # ---------------------------------------------------------------------------
+  # TV 端 Android
+  # ---------------------------------------------------------------------------
+  tv-android:
+    name: TV - Android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare Android signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.TV_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TV_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TV_KEY_PASSWORD }}
+        run: bash scripts/ci/prepare_android_signing.sh simple_live_tv_app
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-${{ env.ANDROID_API_LEVEL }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+            ndk;${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_tv_app/.fvmrc
+          cache: true
+
+      - name: Configure Flutter
+        run: flutter config --jdk-dir "$JAVA_HOME"
+
+      - name: Restore packages
+        working-directory: simple_live_tv_app
+        run: flutter pub get
+
+      - name: Build TV APK (split per ABI)
+        working-directory: simple_live_tv_app
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build TV APK (universal)
+        working-directory: simple_live_tv_app
+        run: flutter build apk --release
+
+      - name: Rename TV APK
+        run: |
+          set -euo pipefail
+          cd simple_live_tv_app/build/app/outputs/flutter-apk
+          mv app-arm64-v8a-release.apk   SimpleLiveTV-android-arm64-v8a.apk
+          mv app-armeabi-v7a-release.apk SimpleLiveTV-android-armeabi-v7a.apk
+          mv app-x86_64-release.apk      SimpleLiveTV-android-x86_64.apk
+          mv app-release.apk             SimpleLiveTV-android-universal.apk
+          ls -lh
+
+      - name: Upload TV Android artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: tv-android
+          if-no-files-found: error
+          path: simple_live_tv_app/build/app/outputs/flutter-apk/SimpleLiveTV-android-*.apk
+
+  # ---------------------------------------------------------------------------
+  # TV 端 Windows
+  # ---------------------------------------------------------------------------
+  tv-windows:
+    name: TV - Windows
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_tv_app/.fvmrc
+          cache: true
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Restore packages
+        working-directory: simple_live_tv_app
+        run: flutter pub get
+
+      - name: Build Windows
+        working-directory: simple_live_tv_app
+        run: flutter build windows --release
+
+      - name: Package ZIP
+        run: |
+          $src = "simple_live_tv_app\build\windows\x64\runner\Release"
+          if (-not (Test-Path $src)) { throw "未找到构建产物: $src" }
+          $out = "simple_live_tv_app\build\SimpleLiveTV-windows-x64.zip"
+          if (Test-Path $out) { Remove-Item $out -Force }
+          Compress-Archive -Path "$src\*" -DestinationPath $out
+          Get-Item $out | Select-Object FullName, Length
+
+      - name: Upload TV Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: tv-windows
+          if-no-files-found: error
+          path: simple_live_tv_app/build/SimpleLiveTV-windows-x64.zip
+
+  # ---------------------------------------------------------------------------
+  # 汇总并发布 Release
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish Release
+    needs:
+      - app-android-ios-macos
+      - app-linux
+      - app-windows
+      - tv-android
+      - tv-windows
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List deliverables
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          test -n "$(ls -A dist)"
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          body: |
+            ## Simple Live ${{ env.RELEASE_TAG }}
+
+            | 平台 | 产物 |
+            | --- | --- |
+            | Android | `SimpleLive-android-arm64-v8a.apk` / `armeabi-v7a` / `x86_64` / `universal` |
+            | Android TV | `SimpleLiveTV-android-*.apk` |
+            | iOS | `SimpleLive-ios-unsigned.ipa`（未签名，需自签后安装） |
+            | macOS | `*.dmg` / `*.zip`（未签名，需 `xattr -dr com.apple.quarantine` 或右键打开） |
+            | Windows | `*.msix`（未签名）/ `*.zip`（解压即用） |
+            | Linux | `*.deb` / `*.zip` |
+
+            > 构建由 GitHub Actions 自动完成，产物未经代码签名。
+          files: dist/*
+          fail_on_unmatched_files: false
+          prerelease: ${{ contains(env.RELEASE_TAG, 'beta') || contains(env.RELEASE_TAG, 'alpha') }}
