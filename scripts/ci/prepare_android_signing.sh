@@ -22,6 +22,8 @@ if [ ! -d "$ANDROID_DIR" ]; then
   exit 1
 fi
 
+# 先转成绝对路径，后面无论怎么 cd 都不会指错
+ANDROID_DIR="$(cd "$ANDROID_DIR" && pwd)"
 cd "$ANDROID_DIR"
 
 STORE_PASSWORD="${STORE_PASSWORD:-simple_live_ci}"
@@ -50,7 +52,7 @@ fi
 
 # 注意：build.gradle.kts 里的 file(storeFile) 以 android/app 为基准解析，
 # 这里写绝对路径，避免相对路径指到 android/app/keystore.jks 而找不到文件。
-STORE_FILE="$(cd "$ANDROID_DIR" && pwd)/keystore.jks"
+STORE_FILE="$ANDROID_DIR/keystore.jks"
 
 printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' \
   "$STORE_FILE" "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > key.properties
