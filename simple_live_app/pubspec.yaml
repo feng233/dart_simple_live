@@ -20,7 +20,7 @@ dependencies:
   logger: ^2.6.2 #日志
   intl: ^0.20.2 #国际化
   qr_flutter: ^4.1.0 #二维码生成
-  dynamic_color: ^1.8.1 #动态颜色
+  dynamic_color: 1.8.1 #动态颜色（锁 1.8.1：1.9.0 的 android/build.gradle.kts 用 kotlin{} 但未 apply Kotlin 插件，导致 Android 构建失败）
   path: any
   collection: any
   udp: ^5.0.3 #UDP

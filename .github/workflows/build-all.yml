@@ -106,6 +106,14 @@ jobs:
         working-directory: simple_live_app
         run: flutter pub get
 
+      # 上传解析出的依赖锁文件，便于提交进仓库固定依赖版本
+      - name: Upload pubspec.lock
+        uses: actions/upload-artifact@v7
+        with:
+          name: pubspec-lock
+          if-no-files-found: ignore
+          path: simple_live_app/pubspec.lock
+
       - name: Build Android APK (split per ABI)
         working-directory: simple_live_app
         run: flutter build apk --release --split-per-abi
@@ -404,6 +412,8 @@ jobs:
       - name: List deliverables
         run: |
           set -euo pipefail
+          # 依赖锁文件只是构建副产物，不作为发布资产
+          rm -f dist/pubspec.lock
           ls -lh dist
           test -n "$(ls -A dist)"
 
