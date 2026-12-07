@@ -48,7 +48,11 @@ else
     -dname "CN=Simple Live CI, OU=CI, O=SimpleLive, L=NA, ST=NA, C=CN" >/dev/null 2>&1
 fi
 
-printf 'storeFile=keystore.jks\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' \
-  "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > key.properties
+# 注意：build.gradle.kts 里的 file(storeFile) 以 android/app 为基准解析，
+# 这里写绝对路径，避免相对路径指到 android/app/keystore.jks 而找不到文件。
+STORE_FILE="$(cd "$ANDROID_DIR" && pwd)/keystore.jks"
+
+printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=%s\n' \
+  "$STORE_FILE" "$STORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > key.properties
 
 echo "==> 已写入 $ANDROID_DIR/key.properties"
